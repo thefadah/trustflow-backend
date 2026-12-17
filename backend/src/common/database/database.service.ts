@@ -1,7 +1,7 @@
 import { Inject, Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
 import { SanitizedLogger } from '../logging/sanitized-logger';
 import { redactError } from '../logging/redaction';
-import { Pool, QueryResult, QueryResultRow } from 'pg';
+import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { PG_POOL, PG_READ_POOLS } from './database.constants';
 
 import { MetricsService } from '../../monitoring/metrics.service';
@@ -179,6 +179,40 @@ export class DatabaseService implements OnModuleDestroy {
     if (this.pool) await this.pool.end();
     if (this.readPools) {
       await Promise.allSettled(this.readPools.map(p => p.end()));
+    }
+  }
+
+  /**
+   * Executes a multi-statement callback inside an explicit `REPEATABLE READ`
+   * transaction so reporting/analytics queries observe a single consistent
+   * point-in-time snapshot without read-skew across concurrent writes (#1062).
+   */
+  async withRepeatableReadTransaction<T>(
+    fn: (client: PoolClient) => Promise<T>,
+    options: { readOnly?: boolean; useReadReplica?: boolean } = {},
+  ): Promise<T> {
+    const readOnly = options.readOnly ?? true;
+    const pool = options.useReadReplica ? this.getReadPool() : this.getPool();
+    const client = await pool.connect();
+
+    const beginSql = readOnly
+      ? 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'
+      : 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ';
+
+    try {
+      await client.query(beginSql);
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        this.logger.error('Failed to rollback REPEATABLE READ transaction', redactError(rollbackError));
+      }
+      throw error;
+    } finally {
+      client.release();
     }
   }
 }
